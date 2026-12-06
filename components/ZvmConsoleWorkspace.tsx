@@ -680,6 +680,7 @@ export default function ZvmConsoleWorkspace() {
               onGetTerminalTail={() =>
                 terminalRef.current?.getBufferTail(65) ?? ''
               }
+              onInjectCommand={handleInjectCommand}
               nvidiaKeyReady={nvidiaKeyReady}
               nvidiaKeySource={nvidiaKeySource}
               nvidiaKeyProbing={nvidiaKeyProbing}
@@ -695,6 +696,7 @@ export default function ZvmConsoleWorkspace() {
               indexStats={indexStats}
               onIngestDir={handleIngestDir}
               onClearIndex={handleClearIndex}
+              onIndexStatsUpdated={setIndexStats}
             />
           </div>
         </div>

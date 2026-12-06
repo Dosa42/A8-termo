@@ -4,6 +4,8 @@ import {
   chunkTerminalLines,
   cosineSimilarity,
   DEFAULT_NVIDIA_EMBED_MODEL,
+  endpointRequiresApiKey,
+  normalizeEmbedEndpointUrl,
   resolveActiveNvidiaModel,
   vectorNorm,
 } from '@/lib/embeddings';
@@ -17,6 +19,7 @@ import type {
 
 interface EmbedRequestBody {
   model?: string;
+  endpointUrl?: string;
   mode?: 'embed' | 'search-pty';
   text?: string;
   inputType?: NvidiaInputType;
@@ -28,23 +31,27 @@ interface EmbedRequestBody {
 }
 
 export async function POST(req: NextRequest) {
-  const { apiKey, source } = getEffectiveNvidiaKey();
-  if (!apiKey) {
-    return NextResponse.json(
-      {
-        needsRamdiskProbe: true,
-        error:
-          "Henüz NVIDIA API anahtarı okunamadı. Bağlı hosttaki \"Ramdisk'ten Oku\" düğmesine basın veya A8 Konsol / ZVM hostuna bağlanın.",
-      },
-      { status: 500 }
-    );
-  }
-
   let body: EmbedRequestBody;
   try {
     body = (await req.json()) as EmbedRequestBody;
   } catch {
-    return NextResponse.json({ error: 'Geçersiz JSON isteği.' }, { status: 400 });
+    return NextResponse.json(
+      { error: 'Geçersiz JSON isteği.' },
+      { status: 400 }
+    );
+  }
+
+  const endpointUrl = normalizeEmbedEndpointUrl(body.endpointUrl);
+  const { apiKey, source } = getEffectiveNvidiaKey();
+  if (endpointRequiresApiKey(endpointUrl) && !apiKey) {
+    return NextResponse.json(
+      {
+        needsRamdiskProbe: true,
+        error:
+          "Henüz NVIDIA API anahtarı okunamadı. Bağlı hosttaki \"Ramdisk'ten Oku\" düğmesine basın veya özel /v1/embeddings adresi girin.",
+      },
+      { status: 500 }
+    );
   }
 
   const requestedModel = body.model ?? DEFAULT_NVIDIA_EMBED_MODEL;
@@ -64,7 +71,7 @@ export async function POST(req: NextRequest) {
     body.truncate === 'START' || body.truncate === 'NONE'
       ? body.truncate
       : 'END';
-  const topK = Math.max(1, Math.min(100, Number(body.topK) || 4));
+  const topK = Math.max(1, Number(body.topK) || 4);
   const minScore = Number.isFinite(Number(body.minScore))
     ? Number(body.minScore)
     : 0;
@@ -85,6 +92,7 @@ export async function POST(req: NextRequest) {
       const [queryRes, passagesRes] = await Promise.all([
         callNvidiaEmbeddingsApi({
           apiKey,
+          endpointUrl,
           model,
           inputs: [text],
           inputType: 'query',
@@ -93,6 +101,7 @@ export async function POST(req: NextRequest) {
         }),
         callNvidiaEmbeddingsApi({
           apiKey,
+          endpointUrl,
           model,
           inputs: chunks,
           inputType: 'passage',
@@ -131,6 +140,7 @@ export async function POST(req: NextRequest) {
     const { vectors, base64Strings, totalTokens, usedModel } =
       await callNvidiaEmbeddingsApi({
         apiKey,
+        endpointUrl,
         model,
         inputs: [text],
         inputType,
@@ -153,9 +163,9 @@ export async function POST(req: NextRequest) {
     });
   } catch (err) {
     const message =
-      err instanceof Error ? err.message : 'NVIDIA NIM API isteği başarısız.';
+      err instanceof Error ? err.message : 'Embedding API isteği başarısız.';
     return NextResponse.json(
-      { error: `NVIDIA API hatası: ${message}` },
+      { error: `Embedding API hatası: ${message}` },
       { status: 502 }
     );
   }

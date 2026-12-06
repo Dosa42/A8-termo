@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   ArrowUp,
   Cpu,
@@ -8,11 +8,13 @@ import {
   FileText,
   Folder,
   FolderSearch,
+  GitBranch,
   HardDrive,
   RefreshCw,
   Search,
   SlidersHorizontal,
   Trash2,
+  Upload,
 } from 'lucide-react';
 import { NVIDIA_EMBED_MODELS } from '@/lib/embeddings';
 import type {
@@ -23,14 +25,24 @@ import type {
   NvidiaEncodingFormat,
   NvidiaInputType,
   NvidiaTruncateMode,
+  SemanticRoute,
   VectorIndexStats,
 } from '@/lib/types';
+import SemanticRouterTab from './SemanticRouterTab';
 
-type EmbedSubTab = 'vector' | 'explorer' | 'options';
+type EmbedSubTab = 'vector' | 'router' | 'explorer' | 'options';
+
+interface RouterSyncStatus {
+  model: string;
+  endpointUrl: string;
+  syncedRouteIds: string[];
+  totalRoutes: number;
+}
 
 interface AiCopilotPanelProps {
   isConnected: boolean;
   onGetTerminalTail: () => string;
+  onInjectCommand: (command: string, execute?: boolean) => void;
   nvidiaKeyReady: boolean;
   nvidiaKeySource: 'env' | 'ramdisk' | 'none';
   nvidiaKeyProbing: boolean;
@@ -46,12 +58,14 @@ interface AiCopilotPanelProps {
   indexStats: VectorIndexStats;
   onIngestDir: (options: IngestOptions) => void;
   onClearIndex: () => void;
+  onIndexStatsUpdated?: (stats: VectorIndexStats) => void;
 }
 
 function getParentDir(path: string): string {
   const clean = path.trim().replace(/\/+/g, '/');
   if (!clean || clean === '/') return '/';
-  const trimmed = clean.length > 1 && clean.endsWith('/') ? clean.slice(0, -1) : clean;
+  const trimmed =
+    clean.length > 1 && clean.endsWith('/') ? clean.slice(0, -1) : clean;
   const idx = trimmed.lastIndexOf('/');
   return idx <= 0 ? '/' : trimmed.slice(0, idx);
 }
@@ -62,9 +76,16 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)}M`;
 }
 
+function formatShortModelLabel(modelId: string): string {
+  if (modelId === 'nvidia/nemotron-3.5-embed-1b') return 'nemotron-3.5-1b';
+  if (modelId === 'nvidia/nemotron-3.5-embed-8b') return 'nemotron-3.5-8b';
+  return modelId;
+}
+
 export default function AiCopilotPanel({
   isConnected,
   onGetTerminalTail,
+  onInjectCommand,
   nvidiaKeyReady,
   nvidiaKeySource,
   nvidiaKeyProbing,
@@ -80,13 +101,14 @@ export default function AiCopilotPanel({
   indexStats,
   onIngestDir,
   onClearIndex,
+  onIndexStatsUpdated,
 }: AiCopilotPanelProps) {
   const [subTab, setSubTab] = useState<EmbedSubTab>('vector');
 
-  // Embedding model & advanced options
   const [embedModel, setEmbedModel] = useState<NvidiaEmbedModelId>(
     'nvidia/nemotron-3.5-embed-1b'
   );
+  const [endpointUrl, setEndpointUrl] = useState<string>('');
   const [embedInputType, setEmbedInputType] =
     useState<NvidiaInputType>('query');
   const [encodingFormat, setEncodingFormat] =
@@ -95,16 +117,24 @@ export default function AiCopilotPanel({
   const [batchSize, setBatchSize] = useState<number>(16);
   const [topK, setTopK] = useState<number>(5);
   const [minScore, setMinScore] = useState<number>(0);
+  const [hybridWeight, setHybridWeight] = useState<number>(0.72);
 
-  // Single embed & search state
   const [embedText, setEmbedText] = useState('');
   const [embedLoading, setEmbedLoading] = useState(false);
   const [embedError, setEmbedError] = useState('');
   const [embedResult, setEmbedResult] = useState<NvidiaEmbedResult | null>(null);
 
-  // File Explorer & Recursive Ingest state
+  const [routes, setRoutes] = useState<SemanticRoute[]>([]);
+  const [syncStatus, setSyncStatus] = useState<RouterSyncStatus>({
+    model: 'nvidia/nemotron-3.5-embed-1b',
+    endpointUrl: '',
+    syncedRouteIds: [],
+    totalRoutes: 0,
+  });
+
   const [explorerInput, setExplorerInput] = useState('/root');
   const [ingestPath, setIngestPath] = useState('/root');
+  const [ingestRoute, setIngestRoute] = useState('general');
   const [maxDepth, setMaxDepth] = useState(4);
   const [maxFiles, setMaxFiles] = useState(50);
   const [maxFileKb, setMaxFileKb] = useState(64);
@@ -118,12 +148,46 @@ export default function AiCopilotPanel({
   );
   const [ingestMode, setIngestMode] = useState<'replace' | 'append'>('replace');
 
+  const [notePath, setNotePath] = useState('/notes/a8-runbook.md');
+  const [noteContent, setNoteContent] = useState('');
+  const [noteIngesting, setNoteIngesting] = useState(false);
+  const [noteFeedback, setNoteFeedback] = useState('');
+
+  useEffect(() => {
+    let cancelled = false;
+    const params = new URLSearchParams();
+    if (embedModel) params.set('model', embedModel);
+    if (endpointUrl.trim()) params.set('endpointUrl', endpointUrl.trim());
+
+    fetch(`/api/rag/router?${params.toString()}`)
+      .then((res) => res.json())
+      .then(
+        (data: {
+          routes?: SemanticRoute[];
+          syncStatus?: RouterSyncStatus;
+          stats?: VectorIndexStats;
+        }) => {
+          if (cancelled) return;
+          if (Array.isArray(data.routes)) setRoutes(data.routes);
+          if (data.syncStatus) setSyncStatus(data.syncStatus);
+          if (data.stats && onIndexStatsUpdated) onIndexStatsUpdated(data.stats);
+        }
+      )
+      .catch(() => {
+        // ignore initial fetch error
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [embedModel, endpointUrl, onIndexStatsUpdated]);
+
   const selectedNvidiaModel =
     NVIDIA_EMBED_MODELS.find((m) => m.id === embedModel) ?? {
       id: embedModel,
       label: embedModel,
       requiresInputType: true,
-      summary: 'Özel NVIDIA NIM modeli',
+      summary: 'Özel /v1/embeddings modeli',
     };
 
   const runNvidiaEmbed = async (mode: 'embed' | 'search-pty' | 'search-index') => {
@@ -145,6 +209,8 @@ export default function AiCopilotPanel({
             query: trimmed,
             topK,
             minScore,
+            hybridWeight,
+            endpointUrl: endpointUrl.trim() || undefined,
             truncate: truncateMode,
           }),
         });
@@ -169,6 +235,7 @@ export default function AiCopilotPanel({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           model: embedModel,
+          endpointUrl: endpointUrl.trim() || undefined,
           mode,
           text: trimmed,
           inputType: embedInputType,
@@ -188,7 +255,7 @@ export default function AiCopilotPanel({
         if (data.needsRamdiskProbe && isConnected) {
           onProbeNvidiaKey();
         }
-        setEmbedError(data.error ?? 'NVIDIA API isteği başarısız oldu.');
+        setEmbedError(data.error ?? 'Embedding API isteği başarısız oldu.');
         setEmbedResult(null);
       } else {
         setEmbedResult(data);
@@ -218,20 +285,75 @@ export default function AiCopilotPanel({
       maxFiles,
       mode: ingestMode,
       model: embedModel,
+      endpointUrl: endpointUrl.trim() || undefined,
+      route: ingestRoute,
       truncate: truncateMode,
       batchSize,
     });
   };
 
+  const handleDirectNoteIngest = async () => {
+    const trimmed = noteContent.trim();
+    if (!trimmed) {
+      setNoteFeedback('Lütfen indekslenecek metin içeriğini girin.');
+      return;
+    }
+    setNoteIngesting(true);
+    setNoteFeedback('');
+    try {
+      const res = await fetch('/api/rag/ingest', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          route: ingestRoute,
+          path: notePath.trim() || '/notes/doc.md',
+          content: trimmed,
+          mode: 'append',
+          model: embedModel,
+          endpointUrl: endpointUrl.trim() || undefined,
+          chunkSize,
+          chunkOverlap,
+          truncate: truncateMode,
+          batchSize,
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        chunksEmbedded?: number;
+        stats?: VectorIndexStats;
+        error?: string;
+        needsRamdiskProbe?: boolean;
+      };
+      if (!res.ok || data.error) {
+        if (data.needsRamdiskProbe && isConnected) onProbeNvidiaKey();
+        setNoteFeedback(data.error ?? 'Metin indekslenemedi.');
+      } else {
+        setNoteFeedback(
+          `Kaydedildi (${ingestRoute}): ${data.chunksEmbedded ?? 0} parça vektör DB'ye eklendi.`
+        );
+        setNoteContent('');
+        if (data.stats && onIndexStatsUpdated) onIndexStatsUpdated(data.stats);
+      }
+    } catch {
+      setNoteFeedback('RAG ingest sunucusuna bağlanılamadı.');
+    } finally {
+      setNoteIngesting(false);
+    }
+  };
+
   const isIngesting =
     ingestStage === 'reading' || ingestStage === 'embedding';
+
+  const availableRouteOptions = Array.from(
+    new Set(['general', ...routes.map((r) => r.namespace)])
+  );
 
   return (
     <aside
       aria-label="NVIDIA Embedding Paneli"
       className="flex flex-col h-full bg-[#111419] border-l border-white/[0.08] min-h-0"
     >
-      {/* Header + Ramdisk Key Status + 3 Sub-tabs */}
+      {/* Header + Ramdisk Key Status + 4 Sub-tabs */}
       <div className="p-4 border-b border-white/[0.08] space-y-3 shrink-0">
         <div className="flex items-center justify-between gap-2">
           <div className="min-w-0">
@@ -283,18 +405,18 @@ export default function AiCopilotPanel({
           )}
         </div>
 
-        {/* 3-Tab Workbench Switcher */}
+        {/* 4-Tab Workbench Switcher */}
         <div
           role="tablist"
           aria-label="NVIDIA Embed çalışma sekmeleri"
-          className="grid grid-cols-3 gap-1 p-1 bg-[#0B0D10] rounded-md border border-white/[0.06]"
+          className="grid grid-cols-4 gap-1 p-1 bg-[#0B0D10] rounded-md border border-white/[0.06]"
         >
           <button
             role="tab"
             type="button"
             aria-selected={subTab === 'vector'}
             onClick={() => setSubTab('vector')}
-            className={`h-8 px-1.5 flex items-center justify-center gap-1 text-[11px] font-medium rounded transition-colors whitespace-nowrap ${
+            className={`h-8 px-1 flex items-center justify-center gap-1 text-[11px] font-medium rounded transition-colors whitespace-nowrap ${
               subTab === 'vector'
                 ? 'bg-[#1D222C] text-[#F3F4F6]'
                 : 'text-neutral-400 hover:text-neutral-200'
@@ -306,9 +428,23 @@ export default function AiCopilotPanel({
           <button
             role="tab"
             type="button"
+            aria-selected={subTab === 'router'}
+            onClick={() => setSubTab('router')}
+            className={`h-8 px-1 flex items-center justify-center gap-1 text-[11px] font-medium rounded transition-colors whitespace-nowrap ${
+              subTab === 'router'
+                ? 'bg-[#1D222C] text-[#E5A93C]'
+                : 'text-neutral-400 hover:text-neutral-200'
+            }`}
+          >
+            <GitBranch className="w-3 h-3 shrink-0" aria-hidden="true" />
+            <span>Router</span>
+          </button>
+          <button
+            role="tab"
+            type="button"
             aria-selected={subTab === 'explorer'}
             onClick={() => setSubTab('explorer')}
-            className={`h-8 px-1.5 flex items-center justify-center gap-1 text-[11px] font-medium rounded transition-colors whitespace-nowrap ${
+            className={`h-8 px-1 flex items-center justify-center gap-1 text-[11px] font-medium rounded transition-colors whitespace-nowrap ${
               subTab === 'explorer'
                 ? 'bg-[#1D222C] text-[#E5A93C]'
                 : 'text-neutral-400 hover:text-neutral-200'
@@ -322,7 +458,7 @@ export default function AiCopilotPanel({
             type="button"
             aria-selected={subTab === 'options'}
             onClick={() => setSubTab('options')}
-            className={`h-8 px-1.5 flex items-center justify-center gap-1 text-[11px] font-medium rounded transition-colors whitespace-nowrap ${
+            className={`h-8 px-1 flex items-center justify-center gap-1 text-[11px] font-medium rounded transition-colors whitespace-nowrap ${
               subTab === 'options'
                 ? 'bg-[#1D222C] text-[#F3F4F6]'
                 : 'text-neutral-400 hover:text-neutral-200'
@@ -341,7 +477,6 @@ export default function AiCopilotPanel({
       <div className="flex-1 overflow-y-auto p-4 space-y-4 min-h-0">
         {subTab === 'vector' && (
           <>
-            {/* Quick Model Switch */}
             <div className="grid grid-cols-2 gap-1.5">
               {NVIDIA_EMBED_MODELS.map((m) => {
                 const selected = m.id === embedModel;
@@ -360,9 +495,7 @@ export default function AiCopilotPanel({
                     }`}
                   >
                     <div className="text-[11px] font-mono truncate">
-                      {m.id === 'nvidia/nemotron-3.5-embed-1b'
-                        ? 'nemotron-3.5-1b'
-                        : 'nemotron-3.5-8b'}
+                      {formatShortModelLabel(m.id)}
                     </div>
                   </button>
                 );
@@ -396,7 +529,6 @@ export default function AiCopilotPanel({
               </div>
             )}
 
-            {/* Text Input + Pull PTY */}
             <div className="space-y-2">
               <div className="flex items-center justify-between gap-2">
                 <label
@@ -462,7 +594,7 @@ export default function AiCopilotPanel({
                   title={
                     indexStats.chunkCount === 0
                       ? 'Önce Dosya & Ingest sekmesinden dizin indeksleyin'
-                      : `${indexStats.chunkCount} indekslenmiş parçada ara`
+                      : `${indexStats.chunkCount} indekslenmiş parçada hibrit ara`
                   }
                   className="h-9 px-2 flex items-center justify-center gap-1 text-[11px] font-medium text-neutral-200 bg-[#181C24] hover:bg-[#222834] border border-white/[0.1] disabled:opacity-40 rounded-md transition-colors whitespace-nowrap"
                 >
@@ -538,7 +670,7 @@ export default function AiCopilotPanel({
                 {embedResult.matches && embedResult.matches.length > 0 && (
                   <div className="space-y-1.5 pt-1 border-t border-white/[0.06]">
                     <div className="text-[11px] text-neutral-400 font-medium">
-                      En Yakın Eşleşmeler (Cosine · Top {embedResult.matches.length})
+                      En Yakın Eşleşmeler (Hibrit · Top {embedResult.matches.length})
                     </div>
                     {embedResult.matches.map((m, idx) => (
                       <div
@@ -547,12 +679,19 @@ export default function AiCopilotPanel({
                       >
                         <div className="flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums">
                           <span className="text-neutral-400 truncate">
-                            {m.path ? `${m.path} (#${m.index + 1})` : `Blok #${m.index + 1}`}
+                            {m.path
+                              ? `${m.path} (#${m.index + 1})`
+                              : `Blok #${m.index + 1}`}
                           </span>
                           <span className="text-emerald-400 shrink-0">
                             {(m.score * 100).toFixed(1)}%
                           </span>
                         </div>
+                        {m.route && (
+                          <div className="text-[10px] font-mono text-[#E5A93C]">
+                            rota: {m.route}
+                          </div>
+                        )}
                         <pre className="text-[11px] font-mono text-neutral-200 whitespace-pre-wrap break-all">
                           {m.text}
                         </pre>
@@ -565,9 +704,31 @@ export default function AiCopilotPanel({
           </>
         )}
 
+        {subTab === 'router' && (
+          <SemanticRouterTab
+            isConnected={isConnected}
+            onGetTerminalTail={onGetTerminalTail}
+            onInjectCommand={onInjectCommand}
+            onProbeNvidiaKey={onProbeNvidiaKey}
+            embedModel={embedModel}
+            endpointUrl={endpointUrl}
+            truncateMode={truncateMode}
+            topK={topK}
+            minScore={minScore}
+            hybridWeight={hybridWeight}
+            routes={routes}
+            syncStatus={syncStatus}
+            indexStats={indexStats}
+            onRoutesUpdated={(nextRoutes, nextSync, nextStats) => {
+              setRoutes(nextRoutes);
+              if (nextSync) setSyncStatus(nextSync);
+              if (nextStats && onIndexStatsUpdated) onIndexStatsUpdated(nextStats);
+            }}
+          />
+        )}
+
         {subTab === 'explorer' && (
           <div className="space-y-4">
-            {/* Remote File Explorer */}
             <div className="p-3 bg-[#0B0D10] border border-white/[0.08] rounded-md space-y-2.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-semibold text-[#F3F4F6]">
@@ -616,7 +777,6 @@ export default function AiCopilotPanel({
                 </button>
               </div>
 
-              {/* Quick Root Shortcuts */}
               <div className="flex flex-wrap gap-1">
                 {['/', '/etc', '/root', '/tmp', '/opt'].map((dir) => (
                   <button
@@ -698,15 +858,35 @@ export default function AiCopilotPanel({
               </div>
             </div>
 
-            {/* Recursive Directory Ingest Controls */}
             <div className="p-3 bg-[#0B0D10] border border-white/[0.08] rounded-md space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-semibold text-[#F3F4F6]">
                   Özyinelemeli Dizin Ingest
                 </span>
-                <span className="text-[10px] font-mono text-neutral-500">
+                <span className="text-[10px] font-mono text-neutral-500 truncate max-w-[140px]">
                   {embedModel}
                 </span>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="ingest-route-namespace"
+                  className="block text-[11px] text-neutral-400 mb-1"
+                >
+                  Hedef Rota / Namespace
+                </label>
+                <select
+                  id="ingest-route-namespace"
+                  value={ingestRoute}
+                  onChange={(e) => setIngestRoute(e.target.value)}
+                  className="w-full h-8 px-2 text-xs font-mono bg-[#111419] text-[#E5A93C] border border-white/[0.1] rounded focus:outline-none focus:border-[#E5A93C]"
+                >
+                  {availableRouteOptions.map((ns) => (
+                    <option key={ns} value={ns}>
+                      {ns}
+                    </option>
+                  ))}
+                </select>
               </div>
 
               <div>
@@ -837,7 +1017,9 @@ export default function AiCopilotPanel({
                     id="ingest-mode"
                     value={ingestMode}
                     onChange={(e) =>
-                      setIngestMode(e.target.value === 'append' ? 'append' : 'replace')
+                      setIngestMode(
+                        e.target.value === 'append' ? 'append' : 'replace'
+                      )
                     }
                     className="w-full h-8 px-1.5 text-[11px] bg-[#111419] text-neutral-200 border border-white/[0.1] rounded focus:outline-none focus:border-[#E5A93C]"
                   >
@@ -909,7 +1091,6 @@ export default function AiCopilotPanel({
                 </div>
               )}
 
-              {/* Current Vector Index Status */}
               <div className="pt-2 border-t border-white/[0.06] flex items-center justify-between gap-2">
                 <div className="text-[11px] text-neutral-400 min-w-0">
                   {indexStats.chunkCount > 0 ? (
@@ -933,12 +1114,75 @@ export default function AiCopilotPanel({
                 )}
               </div>
             </div>
+
+            <div className="p-3 bg-[#0B0D10] border border-white/[0.08] rounded-md space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-[#F3F4F6]">
+                  Doğrudan Metin / Not Ekle (HTTP RAG)
+                </span>
+                <span className="text-[10px] font-mono text-[#E5A93C]">
+                  {ingestRoute}
+                </span>
+              </div>
+              <input
+                type="text"
+                aria-label="Not sanal dosya yolu"
+                value={notePath}
+                onChange={(e) => setNotePath(e.target.value)}
+                placeholder="/notes/a8-runbook.md"
+                className="w-full h-8 px-2.5 text-xs font-mono bg-[#111419] text-neutral-200 border border-white/[0.1] rounded focus:outline-none focus:border-[#E5A93C]"
+              />
+              <textarea
+                rows={3}
+                aria-label="Doğrudan indekslenecek içerik"
+                value={noteContent}
+                onChange={(e) => setNoteContent(e.target.value)}
+                placeholder="SSH bağlantısı olmadan doğrudan RAG DB'ye eklenecek not, log veya doküman..."
+                className="w-full px-2.5 py-2 text-xs bg-[#111419] text-neutral-200 placeholder:text-neutral-600 border border-white/[0.1] rounded resize-none focus:outline-none focus:border-[#E5A93C]"
+              />
+              <button
+                type="button"
+                disabled={noteIngesting}
+                onClick={handleDirectNoteIngest}
+                className="w-full h-8 px-3 flex items-center justify-center gap-1.5 text-[11px] font-medium text-neutral-200 bg-[#171B22] hover:bg-[#222834] border border-white/[0.1] disabled:opacity-45 rounded-md transition-colors"
+              >
+                <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>
+                  {noteIngesting ? 'Vektörleştiriliyor...' : 'RAG DB’ye Ekle'}
+                </span>
+              </button>
+              {noteFeedback && (
+                <p className="text-[11px] text-neutral-300 leading-snug">
+                  {noteFeedback}
+                </p>
+              )}
+            </div>
           </div>
         )}
 
         {subTab === 'options' && (
           <div className="space-y-4">
-            {/* Full Model Selection */}
+            <div className="space-y-1.5">
+              <label
+                htmlFor="opt-endpoint-url"
+                className="block text-xs font-medium text-neutral-300"
+              >
+                Embedding Endpoint URL (NIM / FastAPI / OpenAI Uyumlu)
+              </label>
+              <input
+                id="opt-endpoint-url"
+                type="url"
+                value={endpointUrl}
+                onChange={(e) => setEndpointUrl(e.target.value)}
+                placeholder="https://integrate.api.nvidia.com/v1/embeddings"
+                className="w-full h-8 px-2.5 text-xs font-mono bg-[#0B0D10] text-neutral-200 border border-white/[0.1] rounded-md focus:outline-none focus:border-[#E5A93C]"
+              />
+              <p className="text-[11px] text-neutral-500">
+                Boş bırakılırsa NVIDIA NIM kullanılır; ZVM/A8 üzerinde çalışan özel FastAPI{' '}
+                <code className="font-mono text-neutral-300">/v1/embeddings</code> sunucusu bağlayabilirsiniz.
+              </p>
+            </div>
+
             <div className="space-y-2">
               <div className="text-xs font-medium text-neutral-300">
                 NVIDIA Embedding Modeli
@@ -993,7 +1237,6 @@ export default function AiCopilotPanel({
               </div>
             </div>
 
-            {/* input_type */}
             <div className="space-y-1.5">
               <div className="text-xs font-medium text-neutral-300">
                 Girdi Tipi (input_type)
@@ -1022,15 +1265,8 @@ export default function AiCopilotPanel({
                   passage (Belge)
                 </button>
               </div>
-              <p className="text-[11px] text-neutral-500">
-                Not: Dizin ingest sırasında parçalar otomatik{' '}
-                <code className="font-mono text-neutral-300">passage</code>,
-                aramalarda <code className="font-mono text-neutral-300">query</code>{' '}
-                olarak gönderilir.
-              </p>
             </div>
 
-            {/* encoding_format & truncate */}
             <div className="grid grid-cols-2 gap-2">
               <div className="space-y-1">
                 <label
@@ -1079,8 +1315,7 @@ export default function AiCopilotPanel({
               </div>
             </div>
 
-            {/* batch_size, topK, minScore */}
-            <div className="grid grid-cols-3 gap-2">
+            <div className="grid grid-cols-2 gap-2">
               <div className="space-y-1">
                 <label
                   htmlFor="opt-batch-size"
@@ -1132,6 +1367,30 @@ export default function AiCopilotPanel({
                   step={0.05}
                   value={minScore}
                   onChange={(e) => setMinScore(Number(e.target.value) || 0)}
+                  className="w-full h-9 px-2.5 text-xs font-mono tabular-nums bg-[#0B0D10] text-neutral-200 border border-white/[0.1] rounded-md focus:outline-none focus:border-[#E5A93C]"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label
+                  htmlFor="opt-hybrid-weight"
+                  className="block text-[11px] font-medium text-neutral-300"
+                >
+                  Vektör / BM25 Ağırlığı
+                </label>
+                <input
+                  id="opt-hybrid-weight"
+                  type="number"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={hybridWeight}
+                  onChange={(e) => {
+                    const num = Number(e.target.value);
+                    setHybridWeight(
+                      Number.isFinite(num) ? Math.max(0, Math.min(1, num)) : 0.72
+                    );
+                  }}
                   className="w-full h-9 px-2.5 text-xs font-mono tabular-nums bg-[#0B0D10] text-neutral-200 border border-white/[0.1] rounded-md focus:outline-none focus:border-[#E5A93C]"
                 />
               </div>

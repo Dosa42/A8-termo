@@ -33,13 +33,13 @@ export const NVIDIA_EMBED_MODELS: Array<{
     id: 'baai/bge-m3',
     label: 'baai/bge-m3',
     requiresInputType: false,
-    summary: 'Yerel CPU / Ollama / NIM · 1024d · 100+ dil',
+    summary: 'NIM / FastAPI / TEI · 1024d · 100+ dil · Hibrit uyumlu',
   },
   {
     id: 'nomic-embed-text',
     label: 'nomic-embed-text',
     requiresInputType: false,
-    summary: '8-Core CPU / Ollama · 768d hızlı yerel model',
+    summary: 'Özel /v1/embeddings · 768d hızlı yoğun vektör',
   },
 ];
 
@@ -290,7 +290,8 @@ export function vectorNorm(vec: number[]): number {
 
 export function chunkTerminalLines(
   rawText: string,
-  linesPerChunk = 4
+  linesPerChunk = 4,
+  maxChunks = 0
 ): string[] {
   const lines = rawText
     .split(/\r?\n/)
@@ -303,5 +304,5 @@ export function chunkTerminalLines(
   for (let i = 0; i < lines.length; i += step) {
     chunks.push(lines.slice(i, i + step).join('\n'));
   }
-  return chunks.slice(-16);
+  return maxChunks > 0 ? chunks.slice(-maxChunks) : chunks;
 }

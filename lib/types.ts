@@ -47,6 +47,10 @@ export interface NvidiaEmbedMatch {
   text: string;
   score: number;
   path?: string;
+  route?: string;
+  vectorScore?: number;
+  keywordScore?: number;
+  matchType?: 'hybrid' | 'vector' | 'keyword';
 }
 
 export interface NvidiaEmbedResult {
@@ -83,6 +87,7 @@ export interface IngestOptions {
   executionMode?: EmbedExecutionMode;
   truncate: NvidiaTruncateMode;
   batchSize: number;
+  route?: string;
 }
 
 export interface VectorIndexStats {
@@ -92,6 +97,52 @@ export interface VectorIndexStats {
   model: NvidiaEmbedModelId | null;
   dimensions: number;
   updatedAt: string | null;
+  routes?: Record<string, number>;
+  endpointUrl?: string | null;
+}
+
+export interface SemanticRoute {
+  id: string;
+  name: string;
+  namespace: string;
+  description: string;
+  exemplars: string[];
+  threshold: number;
+  macroCommand?: string;
+  keywords?: string[];
+  updatedAt?: string;
+}
+
+export interface RouteScore {
+  routeId: string;
+  name: string;
+  namespace: string;
+  score: number;
+  vectorScore: number;
+  keywordScore: number;
+  threshold: number;
+  matched: boolean;
+  bestExemplar?: string;
+  macroCommand?: string;
+}
+
+export interface RouterSearchResult {
+  query: string;
+  selectedRoute: string;
+  selectedRouteName: string;
+  routeScore: number;
+  thresholdUsed: number;
+  fallbackUsed: boolean;
+  manualOverride: boolean;
+  macroCommand?: string;
+  allRouteScores: RouteScore[];
+  matches: NvidiaEmbedMatch[];
+  contextBlock: string;
+  model: string;
+  dimensions: number;
+  latencyMs: number;
+  totalTokens?: number;
+  stats: VectorIndexStats;
 }
 
 export interface QuickAction {

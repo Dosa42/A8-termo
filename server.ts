@@ -22,6 +22,8 @@ import {
 } from './lib/nvidia-key-store.ts';
 import {
   callNvidiaEmbeddingsApi,
+  endpointRequiresApiKey,
+  normalizeEmbedEndpointUrl,
   resolveActiveNvidiaModel,
 } from './lib/embeddings.ts';
 import {
@@ -33,7 +35,11 @@ import {
   sanitizeBoundedInt,
   sanitizePosixPath,
 } from './lib/ingest-protocol.ts';
-import { updateVectorIndex, type IndexedChunk } from './lib/vector-index.ts';
+import {
+  normalizeRouteName,
+  updateVectorIndex,
+  type IndexedChunk,
+} from './lib/vector-index.ts';
 import type {
   IngestOptions,
   PtyProtocol,
@@ -192,13 +198,15 @@ app.prepare().then(() => {
       files: Array<{ path: string; content: string }>,
       skippedBinary: number
     ) => {
+      const endpointUrl = normalizeEmbedEndpointUrl(options.endpointUrl);
+      const targetRoute = normalizeRouteName(options.route);
       const { apiKey } = getEffectiveNvidiaKey();
-      if (!apiKey) {
+      if (endpointRequiresApiKey(endpointUrl) && !apiKey) {
         sendEvent(clientWs, {
           kind: 'ingest-progress',
           stage: 'error',
           message:
-            "Dosyalar okundu ancak NVIDIA API anahtarı bulunamadı. Önce Ramdisk'ten Oku ile anahtarı yükleyin.",
+            "Dosyalar okundu ancak NVIDIA API anahtarı bulunamadı. Önce Ramdisk'ten Oku ile anahtarı yükleyin veya özel /v1/embeddings adresi kullanın.",
         });
         return;
       }
@@ -255,6 +263,7 @@ app.prepare().then(() => {
           try {
             const { vectors, usedModel } = await callNvidiaEmbeddingsApi({
               apiKey,
+              endpointUrl,
               model: actualModel,
               inputs: slice.map((c) => c.text),
               inputType: 'passage',
@@ -265,11 +274,12 @@ app.prepare().then(() => {
 
             slice.forEach((item, idx) => {
               indexedChunks.push({
-                id: `${item.path}#${item.chunkIndex}`,
+                id: `${targetRoute}:${item.path}#${item.chunkIndex}`,
                 path: item.path,
                 chunkIndex: item.chunkIndex,
                 text: item.text,
                 vector: vectors[idx] ?? [],
+                route: targetRoute,
               });
             });
           } catch (batchErr) {
@@ -284,6 +294,7 @@ app.prepare().then(() => {
                 try {
                   const { vectors, usedModel } = await callNvidiaEmbeddingsApi({
                     apiKey,
+                    endpointUrl,
                     model: actualModel,
                     inputs: [item.text],
                     inputType: 'passage',
@@ -292,11 +303,12 @@ app.prepare().then(() => {
                   });
                   actualModel = usedModel;
                   indexedChunks.push({
-                    id: `${item.path}#${item.chunkIndex}`,
+                    id: `${targetRoute}:${item.path}#${item.chunkIndex}`,
                     path: item.path,
                     chunkIndex: item.chunkIndex,
                     text: item.text,
                     vector: vectors[0] ?? [],
+                    route: targetRoute,
                   });
                 } catch (singleErr) {
                   skippedByNvidiaApi += 1;
@@ -330,12 +342,14 @@ app.prepare().then(() => {
           mode: options.mode,
           rootPath: sanitizePosixPath(options.rootPath),
           model: actualModel,
+          route: targetRoute,
+          endpointUrl,
         });
 
         const notes: string[] = [];
         if (skippedBinary > 0) notes.push(`${skippedBinary} ikili dosya atlandı`);
         if (skippedByNvidiaApi > 0) {
-          notes.push(`${skippedByNvidiaApi} parça NVIDIA sunucusunca reddedildi`);
+          notes.push(`${skippedByNvidiaApi} parça API sunucusunca reddedildi`);
         }
 
         sendEvent(clientWs, {
@@ -346,8 +360,8 @@ app.prepare().then(() => {
           stats,
           message:
             notes.length > 0
-              ? `Tamamlandı (${actualModel}): ${files.length} dosya (${indexedChunks.length} vektör) indekslendi · ${notes.join(', ')}.`
-              : `Tamamlandı (${actualModel}): ${files.length} dosya (${indexedChunks.length} vektör) indekslendi.`,
+              ? `Tamamlandı (${actualModel} · rota: ${targetRoute}): ${files.length} dosya (${indexedChunks.length} vektör) indekslendi · ${notes.join(', ')}.`
+              : `Tamamlandı (${actualModel} · rota: ${targetRoute}): ${files.length} dosya (${indexedChunks.length} vektör) indekslendi.`,
         });
       } catch (err) {
         const msg =
@@ -355,13 +369,14 @@ app.prepare().then(() => {
         sendEvent(clientWs, {
           kind: 'ingest-progress',
           stage: 'error',
-          message: `NVIDIA Ingest hatası: ${msg}`,
+          message: `RAG Ingest hatası: ${msg}`,
         });
       }
     };
 
     const triggerIngestDir = (rawOpts: Partial<IngestOptions>) => {
       const rootPath = sanitizePosixPath(rawOpts.rootPath ?? '/');
+      const endpointUrl = normalizeEmbedEndpointUrl(rawOpts.endpointUrl);
       if (!upstreamWs || upstreamWs.readyState !== WebSocket.OPEN) {
         sendEvent(clientWs, {
           kind: 'ingest-progress',
@@ -371,12 +386,12 @@ app.prepare().then(() => {
         });
         return;
       }
-      if (!getEffectiveNvidiaKey().apiKey) {
+      if (endpointRequiresApiKey(endpointUrl) && !getEffectiveNvidiaKey().apiKey) {
         sendEvent(clientWs, {
           kind: 'ingest-progress',
           stage: 'error',
           message:
-            "NVIDIA API anahtarı yüklü değil. Önce Ramdisk'ten Oku ile anahtarı yükleyin.",
+            "NVIDIA API anahtarı yüklü değil. Önce Ramdisk'ten Oku ile anahtarı yükleyin veya özel /v1/embeddings adresi kullanın.",
         });
         return;
       }
@@ -408,6 +423,8 @@ app.prepare().then(() => {
         maxFiles: sanitizeBoundedInt(rawOpts.maxFiles, 1, 1000, 50),
         mode: rawOpts.mode === 'append' ? 'append' : 'replace',
         model,
+        endpointUrl,
+        route: normalizeRouteName(rawOpts.route),
         truncate:
           rawOpts.truncate === 'START' || rawOpts.truncate === 'NONE'
             ? rawOpts.truncate

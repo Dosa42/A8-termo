@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import {
   callNvidiaEmbeddingsApi,
+  endpointRequiresApiKey,
+  normalizeEmbedEndpointUrl,
   resolveActiveNvidiaModel,
 } from '@/lib/embeddings';
 import { getEffectiveNvidiaKey } from '@/lib/nvidia-key-store';
@@ -17,9 +19,10 @@ export async function GET() {
   });
 }
 
-export async function DELETE() {
+export async function DELETE(req: NextRequest) {
+  const route = req.nextUrl.searchParams.get('route') ?? undefined;
   return NextResponse.json({
-    stats: clearVectorIndex(),
+    stats: clearVectorIndex(route),
   });
 }
 
@@ -29,34 +32,28 @@ export async function POST(req: NextRequest) {
     return NextResponse.json(
       {
         error:
-          'İndeks henüz boş. Önce "Dosya & Ingest" sekmesinden bir dizini özyinelemeli olarak indeksleyin.',
+          'İndeks henüz boş. Önce "Dosya & Ingest" sekmesinden bir dizini indeksleyin veya HTTP ingest kullanın.',
       },
       { status: 400 }
     );
   }
 
-  const { apiKey } = getEffectiveNvidiaKey();
-  if (!apiKey) {
-    return NextResponse.json(
-      {
-        needsRamdiskProbe: true,
-        error:
-          "NVIDIA API anahtarı bulunamadı. Önce Ramdisk'ten Oku ile anahtarı yükleyin.",
-      },
-      { status: 500 }
-    );
-  }
-
   let body: {
     query?: string;
+    route?: string;
     topK?: number;
     minScore?: number;
+    hybridWeight?: number;
+    endpointUrl?: string;
     truncate?: NvidiaTruncateMode;
   };
   try {
     body = (await req.json()) as typeof body;
   } catch {
-    return NextResponse.json({ error: 'Geçersiz JSON isteği.' }, { status: 400 });
+    return NextResponse.json(
+      { error: 'Geçersiz JSON isteği.' },
+      { status: 400 }
+    );
   }
 
   const query = (body.query ?? '').trim();
@@ -67,41 +64,69 @@ export async function POST(req: NextRequest) {
     );
   }
 
+  const endpointUrl = normalizeEmbedEndpointUrl(
+    body.endpointUrl || stats.endpointUrl || ''
+  );
+  const { apiKey } = getEffectiveNvidiaKey();
+  const needsKey = endpointRequiresApiKey(endpointUrl);
+
   const model = resolveActiveNvidiaModel(stats.model);
   const startedAt = Date.now();
 
-  try {
-    const { vectors, totalTokens, usedModel } = await callNvidiaEmbeddingsApi({
-      apiKey,
-      model,
-      inputs: [query],
-      inputType: 'query',
-      encodingFormat: 'float',
-      truncate: body.truncate ?? 'END',
-    });
+  let queryVec: number[] = [];
+  let usedModel = model;
+  let totalTokens: number | undefined;
 
-    const queryVec = vectors[0] ?? [];
-    const matches = searchVectorIndex({
-      queryVector: queryVec,
-      topK: body.topK ?? 5,
-      minScore: body.minScore ?? 0,
-    });
-
-    return NextResponse.json({
-      model: usedModel,
-      dimensions: queryVec.length,
-      latencyMs: Date.now() - startedAt,
-      preview: queryVec.slice(0, 6),
-      totalTokens,
-      matches,
-      stats,
-    });
-  } catch (err) {
-    const message =
-      err instanceof Error ? err.message : 'Vektör indeks araması başarısız.';
-    return NextResponse.json(
-      { error: `NVIDIA API hatası: ${message}` },
-      { status: 502 }
-    );
+  if (!needsKey || apiKey) {
+    try {
+      const embedRes = await callNvidiaEmbeddingsApi({
+        apiKey,
+        endpointUrl,
+        model,
+        inputs: [query],
+        inputType: 'query',
+        encodingFormat: 'float',
+        truncate: body.truncate ?? 'END',
+      });
+      queryVec = embedRes.vectors[0] ?? [];
+      usedModel = embedRes.usedModel;
+      totalTokens = embedRes.totalTokens;
+    } catch (err) {
+      if (needsKey && !apiKey) {
+        return NextResponse.json(
+          {
+            needsRamdiskProbe: true,
+            error:
+              "NVIDIA API anahtarı bulunamadı. Önce Ramdisk'ten Oku ile anahtarı yükleyin.",
+          },
+          { status: 500 }
+        );
+      }
+      const message =
+        err instanceof Error ? err.message : 'Vektör indeks araması başarısız.';
+      return NextResponse.json(
+        { error: `Embedding API hatası: ${message}` },
+        { status: 502 }
+      );
+    }
   }
+
+  const matches = searchVectorIndex({
+    queryVector: queryVec,
+    queryText: query,
+    route: body.route,
+    topK: body.topK ?? 5,
+    minScore: body.minScore ?? 0,
+    hybridWeight: body.hybridWeight ?? 0.72,
+  });
+
+  return NextResponse.json({
+    model: usedModel,
+    dimensions: queryVec.length || stats.dimensions,
+    latencyMs: Date.now() - startedAt,
+    preview: queryVec.slice(0, 6),
+    totalTokens,
+    matches,
+    stats,
+  });
 }
