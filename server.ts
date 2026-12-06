@@ -799,4 +799,101 @@ app.prepare().then(() => {
   server.listen(port, hostname, () => {
     console.log(`> ZVM Konsol server ready on http://${hostname}:${port}`);
   });
+
+  const ragGatewayPort = Number(process.env.RAG_GATEWAY_PORT ?? 0);
+  if (
+    Number.isInteger(ragGatewayPort) &&
+    ragGatewayPort > 0 &&
+    ragGatewayPort !== port
+  ) {
+    const gatewayMap: Record<string, string> = {
+      '/v1/route': '/api/rag/router',
+      '/v1/rerank': '/api/rag/rerank',
+      '/v1/ingest': '/api/rag/ingest',
+      '/v1/index': '/api/nvidia/index',
+      '/v1/embeddings': '/api/nvidia/embed',
+    };
+
+    const gatewayServer = createServer(async (req, res) => {
+      const parsed = parse(req.url ?? '/', false);
+      const pathname = parsed.pathname ?? '/';
+      const search = parsed.search ?? '';
+
+      if (pathname === '/health' || pathname === '/') {
+        res.statusCode = 200;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(
+          JSON.stringify({
+            ok: true,
+            gatewayPort: ragGatewayPort,
+            appPort: port,
+            routes: gatewayMap,
+          })
+        );
+        return;
+      }
+
+      const targetPath = gatewayMap[pathname] ?? (pathname.startsWith('/api/') ? pathname : null);
+      if (!targetPath) {
+        res.statusCode = 404;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(
+          JSON.stringify({
+            error: `Bilinmeyen gateway yolu: ${pathname}`,
+            routes: ['/health', ...Object.keys(gatewayMap)],
+          })
+        );
+        return;
+      }
+
+      try {
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        }
+        const bodyBuf = chunks.length > 0 ? Buffer.concat(chunks) : undefined;
+        const headers: Record<string, string> = {};
+        if (typeof req.headers['content-type'] === 'string') {
+          headers['content-type'] = req.headers['content-type'];
+        }
+        if (typeof req.headers['authorization'] === 'string') {
+          headers['authorization'] = req.headers['authorization'];
+        }
+
+        const method = req.method ?? 'GET';
+        const upstream = await fetch(
+          `http://127.0.0.1:${port}${targetPath}${search}`,
+          {
+            method,
+            headers,
+            body:
+              method === 'GET' || method === 'HEAD' ? undefined : bodyBuf,
+          }
+        );
+
+        res.statusCode = upstream.status;
+        const ct = upstream.headers.get('content-type');
+        if (ct) res.setHeader('Content-Type', ct);
+        const text = await upstream.text();
+        res.end(text);
+      } catch (err) {
+        res.statusCode = 502;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(
+          JSON.stringify({
+            error:
+              err instanceof Error
+                ? err.message
+                : 'Gateway upstream hatası',
+          })
+        );
+      }
+    });
+
+    gatewayServer.listen(ragGatewayPort, hostname, () => {
+      console.log(
+        `> RAG/Router HTTP Gateway ready on http://${hostname}:${ragGatewayPort}`
+      );
+    });
+  }
 });

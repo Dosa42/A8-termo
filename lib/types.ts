@@ -50,6 +50,7 @@ export interface NvidiaEmbedMatch {
   route?: string;
   vectorScore?: number;
   keywordScore?: number;
+  rerankScore?: number;
   matchType?: 'hybrid' | 'vector' | 'keyword';
 }
 
@@ -113,6 +114,42 @@ export interface SemanticRoute {
   updatedAt?: string;
 }
 
+export interface BlocklistConfig {
+  enabled: boolean;
+  patterns: string[];
+  semanticExemplars: string[];
+  threshold: number;
+  externalEndpointUrl: string;
+}
+
+export interface ForceRouteRule {
+  pattern: string;
+  route: string;
+}
+
+export interface EnforcerConfig {
+  enabled: boolean;
+  strictNamespace: boolean;
+  commandPolicy: 'allow' | 'confirm' | 'deny';
+  maxContextChars: number;
+  forceRouteRules: ForceRouteRule[];
+  externalEndpointUrl: string;
+}
+
+export interface RerankerConfig {
+  enabled: boolean;
+  mode: 'local-rrf' | 'http-rerank';
+  endpointUrl: string;
+  model: string;
+  topN: number;
+}
+
+export interface RouterPipelineConfig {
+  blocklist: BlocklistConfig;
+  enforcer: EnforcerConfig;
+  reranker: RerankerConfig;
+}
+
 export interface RouteScore {
   routeId: string;
   name: string;
@@ -134,6 +171,19 @@ export interface RouterSearchResult {
   thresholdUsed: number;
   fallbackUsed: boolean;
   manualOverride: boolean;
+  blocked?: boolean;
+  blockReason?: string;
+  matchedBlockRule?: string;
+  enforced?: {
+    applied: boolean;
+    strictNamespace: boolean;
+    commandPolicy: 'allow' | 'confirm' | 'deny';
+    forcedByRule?: string;
+    truncatedContext?: boolean;
+    externalDecision?: string;
+  };
+  rerankUsed?: boolean;
+  rerankMode?: string;
   macroCommand?: string;
   allRouteScores: RouteScore[];
   matches: NvidiaEmbedMatch[];

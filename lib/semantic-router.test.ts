@@ -15,12 +15,17 @@ import {
   buildRagContextBlock,
   classifyQueryRoute,
   deleteSemanticRoute,
+  evaluateBlocklist,
+  evaluateEnforcerPreRoute,
+  getPipelineConfig,
   getSemanticRoutes,
   resetDefaultSemanticRoutes,
   setRouteExemplarVectorsForTest,
   setRoutesDbPathForTest,
+  updatePipelineConfig,
   upsertSemanticRoute,
 } from './semantic-router.ts';
+import { localRrfRerank } from './reranker.ts';
 
 function makeTempDir(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'zvm-rag-test-'));
@@ -197,8 +202,112 @@ test('semantic router classifies queries using exemplar vectors and keyword boos
       ],
       'network_mesh'
     );
-    assert.equal(ctx.includes('Semantic Route: network_mesh'), true);
-    assert.equal(ctx.includes('/etc/bat0'), true);
+    assert.equal(ctx.truncated, false);
+    assert.equal(ctx.contextBlock.includes('Semantic Route: network_mesh'), true);
+    assert.equal(ctx.contextBlock.includes('/etc/bat0'), true);
+
+    const truncatedCtx = buildRagContextBlock(
+      [
+        {
+          index: 0,
+          path: '/etc/bat0',
+          route: 'network_mesh',
+          text: 'bat0 gw_mode client '.repeat(20),
+          score: 0.88,
+        },
+      ],
+      'network_mesh',
+      45
+    );
+    assert.equal(truncatedCtx.truncated, true);
+    assert.equal(truncatedCtx.contextBlock.includes('maxContextChars=45'), true);
+  } finally {
+    setRoutesDbPathForTest(null);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('pipeline config persists and blocklist, enforcer, and local RRF reranker behave as configured', async () => {
+  const tmpDir = makeTempDir();
+  const routesPath = path.join(tmpDir, 'pipeline-db.json');
+  try {
+    setRoutesDbPathForTest(routesPath);
+    resetDefaultSemanticRoutes();
+
+    const initial = getPipelineConfig();
+    assert.equal(initial.blocklist.enabled, false);
+    assert.equal(initial.enforcer.commandPolicy, 'allow');
+    assert.equal(initial.reranker.mode, 'local-rrf');
+
+    const updated = updatePipelineConfig({
+      blocklist: {
+        enabled: true,
+        patterns: ['/rm\\s+-rf/i', 'drop table'],
+      },
+      enforcer: {
+        enabled: true,
+        strictNamespace: true,
+        commandPolicy: 'confirm',
+        maxContextChars: 1200,
+        forceRouteRules: [{ pattern: '/bat0|wlan0/i', route: 'network_mesh' }],
+      },
+      reranker: {
+        enabled: true,
+        mode: 'local-rrf',
+        topN: 12,
+      },
+    });
+
+    assert.equal(updated.blocklist.enabled, true);
+    assert.equal(updated.enforcer.strictNamespace, true);
+    assert.equal(updated.enforcer.commandPolicy, 'confirm');
+
+    setRoutesDbPathForTest(routesPath);
+    const reloaded = getPipelineConfig();
+    assert.equal(reloaded.blocklist.patterns.length, 2);
+    assert.equal(reloaded.enforcer.maxContextChars, 1200);
+    assert.equal(reloaded.reranker.topN, 12);
+
+    const blockedRes = await evaluateBlocklist({
+      query: 'please run rm -rf /tmp/test',
+      config: reloaded.blocklist,
+    });
+    assert.equal(blockedRes.blocked, true);
+
+    const allowedRes = await evaluateBlocklist({
+      query: 'check bat0 neighbor status',
+      config: reloaded.blocklist,
+    });
+    assert.equal(allowedRes.blocked, false);
+
+    const forced = await evaluateEnforcerPreRoute({
+      query: 'inspect wlan0 dhcp lease',
+      config: reloaded.enforcer,
+    });
+    assert.equal(forced.forcedRoute, 'network_mesh');
+
+    const reranked = localRrfRerank(
+      'bat0 gw_mode client',
+      [
+        {
+          index: 0,
+          path: '/etc/wlan0',
+          text: 'wlan0 dhcp lease renewal',
+          score: 0.72,
+          keywordScore: 0.1,
+        },
+        {
+          index: 1,
+          path: '/etc/bat0',
+          text: 'bat0 gw_mode client mtu 1532',
+          score: 0.65,
+          keywordScore: 0.9,
+        },
+      ],
+      2
+    );
+    assert.equal(reranked[0].path, '/etc/bat0');
+    assert.equal(typeof reranked[0].rerankScore, 'number');
   } finally {
     setRoutesDbPathForTest(null);
     fs.rmSync(tmpDir, { recursive: true, force: true });

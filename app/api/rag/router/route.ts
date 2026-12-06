@@ -7,14 +7,19 @@ import {
   resolveActiveNvidiaModel,
 } from '@/lib/embeddings';
 import { getEffectiveNvidiaKey } from '@/lib/nvidia-key-store';
+import { rerankMatches } from '@/lib/reranker';
 import {
   buildRagContextBlock,
   classifyQueryRoute,
   deleteSemanticRoute,
+  evaluateBlocklist,
+  evaluateEnforcerPreRoute,
+  getPipelineConfig,
   getRouteSyncStatus,
   getSemanticRoutes,
   resetDefaultSemanticRoutes,
   syncRouteEmbeddings,
+  updatePipelineConfig,
   upsertSemanticRoute,
 } from '@/lib/semantic-router';
 import {
@@ -23,7 +28,41 @@ import {
   normalizeRouteName,
   searchVectorIndex,
 } from '@/lib/vector-index';
-import type { NvidiaTruncateMode } from '@/lib/types';
+import type {
+  BlocklistConfig,
+  EnforcerConfig,
+  NvidiaTruncateMode,
+  RerankerConfig,
+} from '@/lib/types';
+
+function getPortsMetadata() {
+  const appPort = Number(process.env.PORT ?? 3000) || 3000;
+  const rawGateway = Number(process.env.RAG_GATEWAY_PORT ?? 0);
+  const gatewayPort =
+    Number.isInteger(rawGateway) && rawGateway > 0 && rawGateway !== appPort
+      ? rawGateway
+      : null;
+
+  return {
+    appPort,
+    gatewayPort,
+    endpoints: {
+      router: '/api/rag/router',
+      rerank: '/api/rag/rerank',
+      ingest: '/api/rag/ingest',
+      index: '/api/nvidia/index',
+      embed: '/api/nvidia/embed',
+    },
+    gatewayRoutes: {
+      health: '/health',
+      route: '/v1/route',
+      rerank: '/v1/rerank',
+      ingest: '/v1/ingest',
+      index: '/v1/index',
+      embeddings: '/v1/embeddings',
+    },
+  };
+}
 
 export async function GET(req: NextRequest) {
   const stats = getVectorIndexStats();
@@ -38,6 +77,8 @@ export async function GET(req: NextRequest) {
     routes: getSemanticRoutes(),
     syncStatus: getRouteSyncStatus({ model, endpointUrl }),
     stats,
+    pipelineConfig: getPipelineConfig(),
+    ports: getPortsMetadata(),
   });
 }
 
@@ -47,7 +88,8 @@ interface RouterPostBody {
     | 'upsert-route'
     | 'delete-route'
     | 'reset-routes'
-    | 'sync-routes';
+    | 'sync-routes'
+    | 'update-pipeline';
   query?: string;
   model?: string;
   endpointUrl?: string;
@@ -68,6 +110,11 @@ interface RouterPostBody {
     threshold?: number;
     macroCommand?: string;
     keywords?: string[];
+  };
+  pipeline?: {
+    blocklist?: Partial<BlocklistConfig>;
+    enforcer?: Partial<EnforcerConfig>;
+    reranker?: Partial<RerankerConfig>;
   };
 }
 
@@ -90,6 +137,17 @@ export async function POST(req: NextRequest) {
     body.endpointUrl || stats.endpointUrl || ''
   );
   const action = body.action ?? 'route-and-search';
+
+  if (action === 'update-pipeline') {
+    const pipelineConfig = updatePipelineConfig(body.pipeline ?? {});
+    return NextResponse.json({
+      pipelineConfig,
+      routes: getSemanticRoutes(),
+      syncStatus: getRouteSyncStatus({ model, endpointUrl }),
+      stats: getVectorIndexStats(),
+      ports: getPortsMetadata(),
+    });
+  }
 
   if (action === 'upsert-route') {
     const raw = body.route;
@@ -125,6 +183,8 @@ export async function POST(req: NextRequest) {
       routes: getSemanticRoutes(),
       syncStatus: getRouteSyncStatus({ model, endpointUrl }),
       stats: getVectorIndexStats(),
+      pipelineConfig: getPipelineConfig(),
+      ports: getPortsMetadata(),
     });
   }
 
@@ -140,6 +200,8 @@ export async function POST(req: NextRequest) {
       routes,
       syncStatus: getRouteSyncStatus({ model, endpointUrl }),
       stats: getVectorIndexStats(),
+      pipelineConfig: getPipelineConfig(),
+      ports: getPortsMetadata(),
     });
   }
 
@@ -149,6 +211,8 @@ export async function POST(req: NextRequest) {
       routes,
       syncStatus: getRouteSyncStatus({ model, endpointUrl }),
       stats: getVectorIndexStats(),
+      pipelineConfig: getPipelineConfig(),
+      ports: getPortsMetadata(),
     });
   }
 
@@ -178,6 +242,8 @@ export async function POST(req: NextRequest) {
         routes: getSemanticRoutes(),
         syncStatus: getRouteSyncStatus({ model, endpointUrl }),
         stats: getVectorIndexStats(),
+        pipelineConfig: getPipelineConfig(),
+        ports: getPortsMetadata(),
       });
     } catch (err) {
       const msg =
@@ -195,6 +261,47 @@ export async function POST(req: NextRequest) {
   }
 
   const startedAt = Date.now();
+  const pipelineConfig = getPipelineConfig();
+  const ports = getPortsMetadata();
+
+  // Stage 0a: Fast pattern / external Blocklist check before embedding call
+  const preBlock = await evaluateBlocklist({
+    query,
+    config: { ...pipelineConfig.blocklist, semanticExemplars: [] },
+  });
+  if (preBlock.blocked) {
+    return NextResponse.json({
+      query,
+      selectedRoute: 'blocked',
+      selectedRouteName: 'Blocklist Engeli',
+      routeScore: 0,
+      thresholdUsed: pipelineConfig.blocklist.threshold,
+      fallbackUsed: false,
+      manualOverride: false,
+      blocked: true,
+      blockReason: preBlock.reason,
+      matchedBlockRule: preBlock.matchedRule,
+      enforced: {
+        applied: false,
+        strictNamespace: pipelineConfig.enforcer.strictNamespace,
+        commandPolicy: pipelineConfig.enforcer.commandPolicy,
+      },
+      rerankUsed: false,
+      rerankMode: 'skipped',
+      allRouteScores: [],
+      matches: [],
+      contextBlock: '',
+      model,
+      dimensions: 0,
+      latencyMs: Date.now() - startedAt,
+      stats: getVectorIndexStats(),
+      syncStatus: getRouteSyncStatus({ model, endpointUrl }),
+      pipelineConfig,
+      ports,
+      embeddingMode: 'keyword-only' as const,
+    });
+  }
+
   let queryVector: number[] = [];
   let usedModel = model;
   let totalTokens = 0;
@@ -240,6 +347,65 @@ export async function POST(req: NextRequest) {
       "API anahtarı yüklü değil; router ve RAG araması anahtar kelime (BM25) modunda çalıştı. Tam vektör için Ramdisk'ten Oku veya özel /v1/embeddings adresi kullanın.";
   }
 
+  // Stage 0b: Semantic Blocklist check (if exemplars configured)
+  if (
+    pipelineConfig.blocklist.enabled &&
+    pipelineConfig.blocklist.semanticExemplars.length > 0
+  ) {
+    const semBlock = await evaluateBlocklist({
+      query,
+      queryVector,
+      model: usedModel,
+      endpointUrl,
+      apiKey,
+      config: {
+        ...pipelineConfig.blocklist,
+        patterns: [],
+        externalEndpointUrl: '',
+      },
+    });
+    if (semBlock.blocked) {
+      return NextResponse.json({
+        query,
+        selectedRoute: 'blocked',
+        selectedRouteName: 'Semantic Blocklist Engeli',
+        routeScore: 0,
+        thresholdUsed: pipelineConfig.blocklist.threshold,
+        fallbackUsed: false,
+        manualOverride: false,
+        blocked: true,
+        blockReason: semBlock.reason,
+        matchedBlockRule: semBlock.matchedRule,
+        enforced: {
+          applied: false,
+          strictNamespace: pipelineConfig.enforcer.strictNamespace,
+          commandPolicy: pipelineConfig.enforcer.commandPolicy,
+        },
+        rerankUsed: false,
+        rerankMode: 'skipped',
+        allRouteScores: [],
+        matches: [],
+        contextBlock: '',
+        model: usedModel,
+        dimensions: queryVector.length,
+        latencyMs: Date.now() - startedAt,
+        totalTokens: totalTokens || undefined,
+        stats: getVectorIndexStats(),
+        syncStatus: getRouteSyncStatus({ model: usedModel, endpointUrl }),
+        pipelineConfig,
+        ports,
+        embeddingMode,
+        warning,
+      });
+    }
+  }
+
+  // Stage 1: Route Classification + Enforcer Pre-Route rules
+  const enforcerPre = await evaluateEnforcerPreRoute({
+    query,
+    config: pipelineConfig.enforcer,
+  });
+
   const classification = classifyQueryRoute({
     query,
     queryVector,
@@ -251,23 +417,29 @@ export async function POST(req: NextRequest) {
   const rawOverride = (body.routeOverride ?? '').trim();
   const manualOverride = Boolean(rawOverride && rawOverride !== 'auto');
   const routes = getSemanticRoutes();
-  const overrideRouteObj = manualOverride
-    ? routes.find(
-        (r) =>
-          r.id === normalizeRouteName(rawOverride) ||
-          r.namespace === normalizeRouteName(rawOverride)
-      )
-    : undefined;
+  const forcedRoute = !manualOverride ? enforcerPre.forcedRoute : undefined;
 
-  const selectedRoute = manualOverride
+  const targetRouteName = manualOverride
     ? normalizeRouteName(rawOverride)
-    : classification.selectedRoute;
-  const selectedRouteName = manualOverride
-    ? overrideRouteObj?.name ?? selectedRoute
-    : classification.selectedRouteName;
-  const macroCommand = manualOverride
-    ? overrideRouteObj?.macroCommand
-    : classification.macroCommand;
+    : forcedRoute || classification.selectedRoute;
+
+  const matchedRouteObj = routes.find(
+    (r) => r.id === targetRouteName || r.namespace === targetRouteName
+  );
+
+  const selectedRoute = targetRouteName;
+  const selectedRouteName =
+    manualOverride || forcedRoute
+      ? matchedRouteObj?.name ?? selectedRoute
+      : classification.selectedRouteName;
+  const rawMacroCommand =
+    manualOverride || forcedRoute
+      ? matchedRouteObj?.macroCommand
+      : classification.macroCommand;
+  const commandDenied =
+    pipelineConfig.enforcer.enabled &&
+    pipelineConfig.enforcer.commandPolicy === 'deny';
+  const macroCommand = commandDenied ? undefined : rawMacroCommand;
 
   const topK =
     typeof body.topK === 'number' && Number.isFinite(body.topK)
@@ -282,46 +454,90 @@ export async function POST(req: NextRequest) {
       ? body.hybridWeight
       : 0.72;
 
+  const candidateK =
+    topK === 0
+      ? 0
+      : pipelineConfig.reranker.enabled
+        ? Math.max(topK, pipelineConfig.reranker.topN)
+        : topK;
+
   const scopedChunks =
     selectedRoute === 'general' || selectedRoute === 'all'
       ? getVectorChunks('all')
       : getVectorChunks(selectedRoute);
 
-  let fallbackUsed = classification.fallbackUsed;
+  let fallbackUsed = forcedRoute ? false : classification.fallbackUsed;
   const searchRoute =
     selectedRoute === 'general' || selectedRoute === 'all'
       ? 'all'
       : selectedRoute;
 
-  let matches = searchVectorIndex({
+  let candidates = searchVectorIndex({
     queryVector,
     queryText: query,
     route: searchRoute,
-    topK,
+    topK: candidateK,
     minScore,
     hybridWeight,
   });
 
+  const strictNamespace = Boolean(
+    pipelineConfig.enforcer.enabled && pipelineConfig.enforcer.strictNamespace
+  );
+
   if (
-    matches.length === 0 &&
+    !strictNamespace &&
+    candidates.length === 0 &&
     searchRoute !== 'all' &&
     getVectorChunks('all').length > 0 &&
     !manualOverride
   ) {
-    matches = searchVectorIndex({
+    candidates = searchVectorIndex({
       queryVector,
       queryText: query,
       route: 'all',
-      topK,
+      topK: candidateK,
       minScore,
       hybridWeight,
     });
-    if (matches.length > 0 || scopedChunks.length === 0) {
+    if (candidates.length > 0 || scopedChunks.length === 0) {
       fallbackUsed = true;
     }
   }
 
-  const contextBlock = buildRagContextBlock(matches, selectedRoute);
+  // Stage 2: Reranker (local RRF or HTTP /v1/rerank / NVIDIA NIM)
+  const rerankResult = await rerankMatches({
+    query,
+    candidates,
+    topK,
+    config: pipelineConfig.reranker,
+    apiKey,
+  });
+  const matches = rerankResult.matches;
+  if (rerankResult.warning) {
+    warning = warning
+      ? `${warning} | ${rerankResult.warning}`
+      : rerankResult.warning;
+  }
+
+  // Stage 3: Enforcer context truncation & policy metadata
+  const maxChars = pipelineConfig.enforcer.enabled
+    ? pipelineConfig.enforcer.maxContextChars
+    : 0;
+  const { contextBlock, truncated } = buildRagContextBlock(
+    matches,
+    selectedRoute,
+    maxChars
+  );
+
+  const enforcerApplied = Boolean(
+    pipelineConfig.enforcer.enabled &&
+      (strictNamespace ||
+        enforcerPre.forcedByRule ||
+        pipelineConfig.enforcer.commandPolicy !== 'allow' ||
+        truncated ||
+        enforcerPre.externalDecision)
+  );
 
   return NextResponse.json({
     query,
@@ -331,6 +547,19 @@ export async function POST(req: NextRequest) {
     thresholdUsed: classification.thresholdUsed,
     fallbackUsed,
     manualOverride,
+    blocked: false,
+    enforced: {
+      applied: enforcerApplied,
+      strictNamespace,
+      commandPolicy: pipelineConfig.enforcer.enabled
+        ? pipelineConfig.enforcer.commandPolicy
+        : 'allow',
+      forcedByRule: enforcerPre.forcedByRule,
+      truncatedContext: truncated,
+      externalDecision: enforcerPre.externalDecision,
+    },
+    rerankUsed: rerankResult.rerankUsed,
+    rerankMode: rerankResult.rerankMode,
     macroCommand,
     allRouteScores: classification.allRouteScores,
     matches,
@@ -341,6 +570,8 @@ export async function POST(req: NextRequest) {
     totalTokens: totalTokens || undefined,
     stats: getVectorIndexStats(),
     syncStatus: getRouteSyncStatus({ model: usedModel, endpointUrl }),
+    pipelineConfig,
+    ports,
     embeddingMode,
     warning,
   });
