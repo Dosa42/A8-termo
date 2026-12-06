@@ -458,6 +458,30 @@ export default function ZvmConsoleWorkspace() {
     wsRef.current.send(JSON.stringify({ kind: 'probe-nvidia-key' }));
   }, []);
 
+  const handleSetManualNvidiaKey = useCallback(async (key: string) => {
+    try {
+      const res = await fetch('/api/nvidia/status', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ apiKey: key }),
+      });
+      const data = (await res.json()) as {
+        ready?: boolean;
+        source?: 'env' | 'ramdisk' | 'none';
+        error?: string;
+      };
+      if (res.ok && data.ready) {
+        setNvidiaKeyReady(true);
+        setNvidiaKeySource(data.source ?? 'ramdisk');
+        setNvidiaKeyMessage('NVIDIA API anahtarı manuel olarak kaydedildi.');
+      } else {
+        setNvidiaKeyMessage(data.error ?? 'API anahtarı kaydedilemedi.');
+      }
+    } catch {
+      setNvidiaKeyMessage('Anahtar kaydedilirken hata oluştu.');
+    }
+  }, []);
+
   const handleListDir = useCallback((targetPath: string) => {
     if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
       setFsError('Dosya gezgini için önce canlı bir PTY hostuna bağlanın.');

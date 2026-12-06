@@ -16,10 +16,10 @@ test('isAllowedNvidiaModel accepts custom model IDs without restrictions and res
   assert.equal(isAllowedNvidiaModel(''), false);
   assert.equal(
     resolveActiveNvidiaModel('nvidia/llama-3.2-nv-embedqa-1b-v2'),
-    'nvidia/nemotron-3.5-embed-1b'
+    'nvidia/llama-3.2-nv-embedqa-1b-v2'
   );
   assert.equal(
-    resolveActiveNvidiaModel('baai/bge-m3'),
+    resolveActiveNvidiaModel(''),
     'nvidia/nemotron-3.5-embed-1b'
   );
 });
