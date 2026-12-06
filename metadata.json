@@ -1,0 +1,6 @@
+{
+  "name": "ZVM Konsol",
+  "description": "ZVM ve ttyd 7681 sunucuları için WebSocket PTY köprüsü ve çoklu yapay zeka yardımcısı içeren TUI terminal çalışma alanı.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
